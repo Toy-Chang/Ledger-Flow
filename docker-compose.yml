@@ -1,50 +1,94 @@
+# Local runtime: MySQL, Redis, RocketMQ (namesrv + broker) and both services.
+# Optional: docker compose --profile observability up -d   (adds Prometheus on :9090)
+name: ledgerflow
+
+x-service-env: &service-env
+  REDIS_HOST: redis
+  ROCKETMQ_NAMESRV: rocketmq-namesrv:9876
+  JWT_SECRET: ${JWT_SECRET:-change_me_to_a_long_random_secret_at_least_32_chars}
+  INTERNAL_TOKEN: ${INTERNAL_TOKEN:-change_me_internal_token}
+
 services:
   mysql:
-    image: mysql:8.0
-    container_name: coreledger-mysql
+    image: mysql:8.0.36
     environment:
-      MYSQL_DATABASE: ${MYSQL_DATABASE:-coreledger}
-      MYSQL_USER: ${MYSQL_USER:-coreledger}
-      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-change_me}
-      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-change_me}
-    ports:
-      - "3306:3306"
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-change_me_root}
+      ACCOUNT_DB_PASSWORD: ${ACCOUNT_DB_PASSWORD:-change_me_account}
+      TRANSFER_DB_PASSWORD: ${TRANSFER_DB_PASSWORD:-change_me_transfer}
+    command: ["--innodb-buffer-pool-size=256M", "--max-connections=200"]
+    ports: ["3306:3306"]
     volumes:
       - mysql_data:/var/lib/mysql
+      - ./deploy/mysql/init:/docker-entrypoint-initdb.d:ro
     healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-p${MYSQL_ROOT_PASSWORD:-change_me}"]
+      test: ["CMD-SHELL", "mysqladmin ping -h localhost -uroot -p$$MYSQL_ROOT_PASSWORD"]
       interval: 10s
       timeout: 5s
-      retries: 10
+      retries: 12
 
   redis:
     image: redis:7-alpine
-    container_name: coreledger-redis
-    ports:
-      - "6379:6379"
+    ports: ["6379:6379"]
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 10s
       timeout: 5s
       retries: 10
 
-  app:
-    build: .
-    container_name: coreledger-app
-    depends_on:
-      mysql:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
+  rocketmq-namesrv:
+    image: apache/rocketmq:5.3.4
+    command: sh mqnamesrv
     environment:
-      DB_URL: jdbc:mysql://mysql:3306/${MYSQL_DATABASE:-coreledger}?useUnicode=true&characterEncoding=utf8&useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC
-      DB_USERNAME: ${MYSQL_USER:-coreledger}
-      DB_PASSWORD: ${MYSQL_PASSWORD:-change_me}
-      REDIS_HOST: redis
-      REDIS_PORT: 6379
-      JWT_SECRET: ${JWT_SECRET:-change_me_to_a_long_random_secret_at_least_32_chars}
-    ports:
-      - "8080:8080"
+      JAVA_OPT_EXT: "-Xms128m -Xmx128m -Xmn64m"
+    ports: ["9876:9876"]
+
+  rocketmq-broker:
+    image: apache/rocketmq:5.3.4
+    command: sh mqbroker -n rocketmq-namesrv:9876 -c /home/rocketmq/broker.conf
+    environment:
+      JAVA_OPT_EXT: "-Xms256m -Xmx256m -Xmn128m"
+    volumes:
+      - ./deploy/rocketmq/broker.conf:/home/rocketmq/broker.conf:ro
+    ports: ["10911:10911"]
+    depends_on: [rocketmq-namesrv]
+
+  account-service:
+    build:
+      context: .
+      args: { MODULE: ledgerflow-account-service }
+    environment:
+      <<: *service-env
+      DB_URL: jdbc:mysql://mysql:3306/ledgerflow_account?useUnicode=true&characterEncoding=utf8&useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC
+      DB_USERNAME: lf_account
+      DB_PASSWORD: ${ACCOUNT_DB_PASSWORD:-change_me_account}
+    ports: ["8081:8081"]
+    depends_on:
+      mysql: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      rocketmq-broker: { condition: service_started }
+
+  transfer-service:
+    build:
+      context: .
+      args: { MODULE: ledgerflow-transfer-service }
+    environment:
+      <<: *service-env
+      DB_URL: jdbc:mysql://mysql:3306/ledgerflow_transfer?useUnicode=true&characterEncoding=utf8&useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC
+      DB_USERNAME: lf_transfer
+      DB_PASSWORD: ${TRANSFER_DB_PASSWORD:-change_me_transfer}
+      ACCOUNT_SERVICE_URL: http://account-service:8081
+    ports: ["8082:8082"]
+    depends_on:
+      mysql: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      account-service: { condition: service_started }
+
+  prometheus:
+    image: prom/prometheus:v2.53.0
+    profiles: ["observability"]
+    volumes:
+      - ./deploy/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports: ["9090:9090"]
 
 volumes:
   mysql_data:
