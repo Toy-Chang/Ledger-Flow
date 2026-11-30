@@ -26,7 +26,7 @@ LedgerFlow 是在本人独立开发的 [CoreLedger](https://github.com/Toy-Chang
 | 1 | Maven 多模块 + 两个微服务 | 4 个模块：`common`、`messaging` 为公共库，`account-service`、`transfer-service` 为独立部署的服务 |
 | 2 | 数据所有权 | 两个逻辑库、两个数据库用户，各自只授权自己的库；跨服务只走内部 API 与消息，不跨库访问 |
 | 3 | 本地事务原子记账 | 转出、转入账户同属账务库：扣款 + 入账 + 两条流水 + 记账结果 + 结果事件在一个本地事务内完成 |
-| 4 | 乐观锁 + 悲观锁 | 出入账沿用 CoreLedger 的 `@Version` 乐观锁；划转记账用 `SELECT ... FOR UPDATE` 并按账户 id 升序加锁 |
+| 4 | 乐观锁 + 悲观锁 | 普通出入账（deposit / withdraw）沿用 CoreLedger 的 `@Version` 乐观锁；划转记账用 `SELECT ... FOR UPDATE` 并按账户 id 升序加锁 |
 | 5 | 请求幂等 | Redis `SETNX` 快速拦截 + `UNIQUE(initiator_user_id, request_id)` 兜底；重放返回同一划转单，参数不同返回 409 |
 | 6 | 消费幂等 | `message_consume_log(consumer_group, event_id)` 与业务数据同事务；账务侧再以 `transfer_no` 唯一键兜底 |
 | 7 | Transactional Outbox | 业务数据与事件同事务落库；`FOR UPDATE SKIP LOCKED` 领取，`SEND_OK` 才标记已发送，失败指数退避 |
@@ -124,10 +124,10 @@ stateDiagram-v2
 
 ### 4.2 乐观锁与悲观锁并发控制
 
-- **场景**：出入账来自用户 HTTP 请求，冲突时可以让客户端重试；划转记账发生在 MQ 消费端，冲突只能整条消息重投。
+- **场景**：普通出入账（`deposit` / `withdraw`）来自用户 HTTP 请求，冲突时可以让客户端重试；划转记账发生在 MQ 消费端，冲突只能整条消息重投。因此两者采用不同的锁：**普通出入账用乐观锁，划转记账用悲观锁**。
 - **机制**：
-  - 出入账保留 CoreLedger 实现：`Account.version` + `OptimisticLockerInnerInterceptor`，`updateById` 影响行数为 0 返回 `409 OPTIMISTIC_LOCK_CONFLICT`。
-  - 划转记账使用 `AccountMapper.selectForUpdate`，并**按账户 id 升序**加锁，避免 A→B 与 B→A 并发时互相等待。
+  - 普通出入账（乐观锁）保留 CoreLedger 实现：`Account.version` + `OptimisticLockerInnerInterceptor`，`updateById` 影响行数为 0 返回 `409 OPTIMISTIC_LOCK_CONFLICT`。
+  - 划转记账（悲观锁）使用 `AccountMapper.selectForUpdate`，并**按账户 id 升序**加锁，使 A→B 与 B→A 并发时按相同顺序申请锁，降低这类交叉划转的死锁风险。
 
 ```java
 // Lock both rows in ascending id order: A->B and B->A running concurrently cannot deadlock.
@@ -141,7 +141,8 @@ Account a2 = accountMapper.selectForUpdate(second);
 existing = postingMapper.selectByTransferNo(command.transferNo());
 ```
 
-- **价值**：消费端热点账户在短事务内排队，而不是产生重试风暴；两种锁对同一行兼容：持锁期间 `@Version` 检查仍然生效，不会让出入账静默覆盖划转结果。
+- **价值**：消费端热点账户在短事务内排队，减少重试风暴；两种锁可作用于同一行：划转更新同样递增 `version`，并发的出入账会因版本不符被拒绝，而不是静默覆盖划转结果。
+- **边界**：固定加锁顺序只覆盖"同一事务锁两个账户"这一场景，不代表系统不会发生死锁（例如与其他加锁顺序的事务或间隙锁交互）。InnoDB 检测到死锁时回滚其中一个事务，消费端将其作为技术失败重试。代码注释中的 "cannot deadlock" 仅指 A→B / B→A 交叉的情形。
 
 ### 4.3 请求幂等与消费端幂等
 
@@ -169,7 +170,7 @@ try {
 } ...
 ```
 
-- **价值**：同一 eventId 的并发投递在唯一键上排队，后到者看到重复后跳过；恢复任务的重新下发换了 eventId，但 `transfer_no` 唯一键保证不会二次记账。
+- **价值**：同一 eventId 的并发投递在唯一键上排队，后到者看到重复后跳过；恢复任务的重新下发换了 eventId，但"加锁后再次检查已有记账"与 `transfer_no` 唯一键共同阻止二次记账。
 - **Redis 降级**：划转建单时 Redis 不可用会记录告警并直接依赖数据库唯一键，不拒绝请求。
 
 ### 4.4 Transactional Outbox 与 RocketMQ
@@ -192,8 +193,8 @@ List<OutboxEvent> lockDueEvents(@Param("now") LocalDateTime now, @Param("limit")
 | 消息已发送，`SENT` 状态未写入 | 下次再次发送，消费端按 eventId 去重 |
 | 发送持续失败 | `FAILED`，管理员 `POST /api/v1/admin/messaging/outbox/{id}/retry` 重置为 `NEW` |
 
-- **价值**：At-least-once 投递，不依赖 MQ 的事务特性；未发送的消息可在表中查询、审计和重投。
-- **取舍**：未使用 RocketMQ 事务消息。事务消息同样需要本地状态表供 broker 回查，而 outbox 可直接在测试中断言、可人工重投；代价是轮询带来的延迟和对数据库的周期查询。
+- **价值**：业务数据与待发送事件原子持久化，未发送或发送失败的事件可在重启后继续投递，也可在表中查询、审计和重投。投递语义为 at-least-once，但有边界：自动重试达到 10 次后事件标记为 `FAILED` 并停止自动发送，需要管理员排查后重置；消费端同样在重试耗尽后转入业务死信，需要人工处理。
+- **取舍**：未使用 RocketMQ 事务消息。事务消息需要生产方实现回查逻辑，回查可以依据业务表本身（例如划转单是否存在）或本地事务记录，不一定需要独立状态表；它的投递时机由 broker 驱动。Outbox 把待发送事件显式落表，可直接在测试中断言、可人工重投；代价是轮询带来的延迟和对数据库的周期查询。
 
 ### 4.5 跨服务最终一致性与交易状态机
 
@@ -214,7 +215,7 @@ UPDATE transfer_orders SET status = #{to}, ... , version = version + 1
 WHERE transfer_no = #{transferNo} AND status = #{from}
 ```
 
-- **价值**：`SUCCEEDED`、`FAILED` 为终态，迟到或重复的结果不会改变它；与当前终态矛盾的结果不会被应用，只记录错误日志和 `ledgerflow.transfers.result.conflicts` 指标，并由对账登记为差错。
+- **价值**：`SUCCEEDED`、`FAILED` 为终态，条件更新会拒绝迟到或重复结果对终态的修改；与当前终态矛盾的结果不会被应用，只记录错误日志和 `ledgerflow.transfers.result.conflicts` 指标，并由对账登记为差错。
 - **一致性边界**：订单与账务之间是最终一致；建单接口返回 `202 PENDING`，客户端通过查询接口获取最终状态。
 
 ### 4.6 消息重试、业务死信与人工重投
@@ -246,7 +247,7 @@ if (order.getDispatchCount() < properties.recovery().maxDispatch()) {
     });
 ```
 
-- **人工取消的"栅栏"**：`POST /api/v1/admin/transfers/{transferNo}/cancel` 不直接把订单改为 `FAILED`，而是先调用 Account 的 `/cancellation`，在账务侧写入 `REJECTED`（`reject_code = CANCELLED`）记账；之后到达的命令看到已有记账直接返回，资金不会再移动。如果取消时发现划转已被记账，则按实际记账结果回写。
+- **人工取消的"栅栏"**：`POST /api/v1/admin/transfers/{transferNo}/cancel` 不直接把订单改为 `FAILED`，而是先调用 Account 的 `/cancellation`，在账务侧写入 `REJECTED`（`reject_code = CANCELLED`）记账；之后到达的命令在记账前会查到已有记账并直接返回，从而阻止该划转再次移动资金。如果取消时发现划转已被记账，则按实际记账结果回写。
 
 ```java
 public TransferPosting cancel(TransferCommandEvent command) {
@@ -295,7 +296,7 @@ public TransferPosting cancel(TransferCommandEvent command) {
 
 - **场景**：账户详情读多写少；余额变更后不能长期返回旧值。
 - **机制**：`GET /api/v1/accounts/{id}` 沿用 CoreLedger 的 Cache Aside：读 `cache:account:{id}`，未命中查库回写（TTL 300s），不存在的账户写 `__NULL__`（TTL 60s）防穿透。LedgerFlow 把"删除缓存"移到**事务提交之后**：出入账通过 `TransactionSynchronization.afterCompletion`，划转记账通过 `afterCommit` 同时删除两个账户的缓存。
-- **价值**：修复了 CoreLedger 在提交前删除缓存、并发读可能回填旧值的问题。余额计算始终读数据库并持行锁，缓存只影响查询接口。
+- **价值**：避免了 CoreLedger "提交前删除缓存"带来的旧值回填窗口，降低缓存不一致风险。但不能消除所有场景：例如读请求在提交前读到旧值、在删除缓存之后才写回缓存，旧值仍会保留到 TTL 过期（默认 300s）。余额计算始终读数据库并持行锁，缓存只影响查询接口。
 - **取舍**：提交后删除缓存失败只记录日志，靠 TTL 兜底，不会让已提交的记账失败。
 
 ### 4.11 JWT / RBAC 与内部服务认证
@@ -639,25 +640,25 @@ docker compose up -d --build && ./scripts/e2e.sh   # 端到端（需要 curl、j
 两个账户都属于 Account Service 的同一个库，本地事务就能保证原子性。分布式事务解决的是"多个数据所有者"的问题，这里不存在。跨服务的只有"划转单状态"与"记账结果"的同步，它们允许短暂不一致，用最终一致即可。
 
 **Q3. 为什么选 Transactional Outbox？**
-它把"写业务数据"和"产生事件"放在同一个数据库事务中，消除了"提交了但没发消息"或"发了消息但回滚了"的窗口。`OutboxService.enqueue` 使用 `MANDATORY` 传播，代码上不可能在事务外写事件。
+它把"写业务数据"和"写待发送事件"放在同一个数据库事务中，二者原子持久化：不会出现"回滚了却发出消息"，"已提交但消息未发出"的事件会留在表中由 relay 继续投递。数据库提交与 MQ 投递之间仍存在时间差，只是这段时间内事件不会丢失。`OutboxService.enqueue` 使用 `MANDATORY` 传播，代码上不可能在事务外写事件。
 
 **Q4. Outbox 和 RocketMQ 事务消息有什么区别？**
-事务消息先发半消息，执行本地事务后提交或回滚，broker 还需要回查生产方，本质上也要一张本地状态表。Outbox 不依赖 MQ 特性，事件可查询、可重置、可在测试中断言；缺点是轮询带来延迟（本项目默认 200ms）和数据库查询压力。本项目未实现事务消息。
+事务消息先发半消息，执行本地事务后提交或回滚；状态不明时 broker 回查生产方，回查可依据业务表或本地事务记录判断，不一定需要独立状态表。Outbox 不依赖 MQ 特性，事件可查询、可重置、可在测试中断言；缺点是轮询带来延迟（本项目默认 200ms）和数据库查询压力。本项目未实现事务消息。
 
 **Q5. 数据库提交后服务宕机怎么办？消息发送成功但状态没更新怎么办？**
-前者：outbox 行仍为 `NEW`，服务重启后 relay 继续发送。后者：该行下一轮会被再次发送，消费端以 `UK(consumer_group, event_id)` 去重。这就是 at-least-once + 幂等消费。
+前者：outbox 行仍为 `NEW`，服务重启后 relay 继续发送。后者：该行下一轮会被再次发送，消费端以 `UK(consumer_group, event_id)` 去重。这就是 at-least-once + 幂等消费。边界：发送重试 10 次仍失败时事件转为 `FAILED`，不再自动发送，需要人工重置；对应划转单停留在 `PENDING`，由恢复任务回查或重发。
 
 **Q6. 如何处理重复投递和重复消费？**
-两层：消费日志与业务数据同事务写入，同一 eventId 只处理一次；恢复任务重发的命令换了 eventId，但账务侧 `transfer_postings UK(transfer_no)` 和"加锁后再查一次已有记账"保证同一划转最多记账一次。
+两层：消费日志与业务数据同事务写入，同一 eventId 只处理一次；恢复任务重发的命令换了 eventId，但账务侧 `transfer_postings UK(transfer_no)` 和"加锁后再查一次已有记账"共同限制同一划转最多记账一次（该行为的并发集成测试已编写、未运行）。
 
 **Q7. 为什么 Redis 幂等不能替代数据库唯一约束？**
 Redis key 有 TTL，可能过期、可能故障，与数据库写入也不在一个事务里。Redis 负责低成本快速拦截；数据库唯一约束是持久、与业务数据同事务的最终防线。建单时 Redis 不可用会直接降级为只靠唯一约束。
 
 **Q8. 为什么出入账用乐观锁、划转记账用悲观锁？**
-出入账是 HTTP 请求，冲突时返回 409，由客户端决定是否重试，乐观锁无需持锁等待。划转记账在 MQ 消费端，冲突只能整条消息重投，热点账户上会形成重试风暴；短事务内 `FOR UPDATE` 排队更稳定。
+普通出入账（乐观锁）是 HTTP 请求，冲突时返回 409，由客户端决定是否重试，乐观锁无需持锁等待。划转记账（悲观锁）在 MQ 消费端，冲突只能整条消息重投，热点账户上会形成重试风暴；短事务内 `FOR UPDATE` 排队更稳定。
 
 **Q9. 并发划转如何减少死锁？**
-`TransferPostingService` 总是按账户 id 升序加锁，A→B 与 B→A 申请锁的顺序一致，不会形成循环等待。`TransferPostingIT` 中有交叉并发的测试用例（已编写，未运行）。
+`TransferPostingService` 总是按账户 id 升序加锁，A→B 与 B→A 申请锁的顺序一致，避免这两笔划转之间形成循环等待。这只降低特定场景的死锁风险，不能排除所有死锁；InnoDB 检测到死锁会回滚一个事务，消费端按技术失败重试。`TransferPostingIT` 中有交叉并发的测试用例（已编写，未运行）。
 
 **Q10. 状态机如何处理乱序消息？**
 状态更新是 `UPDATE ... WHERE transfer_no = ? AND status = 当前状态`，并先用 `canTransitTo` 校验目标状态。终态没有可达状态，所以迟到的 `REJECTED` 不能覆盖 `SUCCEEDED`；矛盾结果只记日志和指标，由对账登记为 `STATUS_MISMATCH`。
@@ -666,7 +667,7 @@ Redis key 有 TTL，可能过期、可能故障，与数据库写入也不在一
 恢复任务先回查账务记账结果，有结果直接回写；没有才重发命令（`dispatch_count` CAS 防止多实例重复下发），耗尽后转 `MANUAL_REVIEW`。账务服务不可达时不改状态，因为此时无法区分"没记账"和"查不到"。
 
 **Q12. 人工取消如何避免迟到消息继续记账？**
-取消时先在账务侧写入 `REJECTED(CANCELLED)` 记账作为栅栏，再回写订单。之后到达的命令看到 `transfer_no` 已有记账就直接返回。如果取消时发现已经记账，则以实际记账结果为准。
+取消时先在账务侧写入 `REJECTED(CANCELLED)` 记账作为栅栏，再回写订单。之后到达的命令在加锁后会查到 `transfer_no` 已有记账并直接返回；并发情况下由 `UK(transfer_no)` 兜底。如果取消时发现已经记账，则以实际记账结果为准。
 
 **Q13. 日终对账解决什么问题？**
 它是独立于实时链路的核对：用订单与记账结果逐笔比对，发现漏记、无单记账、金额 / 账户不符、状态不一致；再用账务完整性检查验证"余额 = 流水净额""每笔划转一出一入且金额相等""全局转出 = 转入"。只有不涉及资金移动的差错会自动处理。
@@ -678,7 +679,7 @@ Redis key 有 TTL，可能过期、可能故障，与数据库写入也不在一
 没有跨库的资金原子操作，Seata 解决不了实际问题。两个服务、固定地址、少量内部调用，不需要注册中心、网关和熔断组件；本地资源也有限。这些属于规模扩大后的可选方案，不在当前实现中。
 
 **Q16. 如何验证资金一致性？**
-设计上：资金守恒由本地事务保证，重复由唯一约束保证，跨服务一致性由对账兜底。测试上：`TransferPostingServiceTest` 已验证记账逻辑分支；`TransferPostingIT` 的交叉并发用例断言最终余额与完整性检查结果，`perf/transfer.js` 设计为压测后调用完整性检查。这两项已编写但尚未运行，因此目前不能声称已在真实环境中验证。
+设计上：单笔划转的资金守恒依赖本地事务，重复记账由唯一约束阻止，跨服务不一致由恢复任务和对账发现并处理。测试上：`TransferPostingServiceTest` 已验证记账逻辑分支；`TransferPostingIT` 的交叉并发用例断言最终余额与完整性检查结果，`perf/transfer.js` 设计为压测后调用完整性检查。这两项已编写但尚未运行，因此目前不能声称已在真实环境中验证。
 
 **Q17. LedgerFlow 当前有哪些架构限制？**
 outbox 轮询有延迟；完整性检查是全表聚合，只适合日终批处理；内部认证是共享令牌而非 mTLS；RocketMQ 为单 broker 本地部署；集成、端到端和压测尚未运行。见第 12 章。
