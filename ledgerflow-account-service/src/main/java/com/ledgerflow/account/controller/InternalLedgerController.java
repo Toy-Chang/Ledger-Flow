@@ -10,6 +10,8 @@ import com.ledgerflow.common.exception.BusinessException;
 import com.ledgerflow.common.internal.LedgerIntegrityReport;
 import com.ledgerflow.common.internal.PostingView;
 import com.ledgerflow.common.internal.ReversalRequest;
+import com.ledgerflow.common.event.TransferCommandEvent;
+import org.springframework.dao.DuplicateKeyException;
 import io.swagger.v3.oas.annotations.Operation;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.Max;
@@ -67,6 +69,20 @@ public class InternalLedgerController {
     @PostMapping("/postings/{transferNo}/reversal")
     public ApiResponse<PostingView> reverse(@PathVariable String transferNo, @Valid @RequestBody ReversalRequest request) {
         return ApiResponse.success(toView(postingService.reverse(transferNo, request)));
+    }
+
+    @Operation(summary = "Fence a never-posted transfer as REJECTED (operator cancellation)")
+    @PostMapping("/postings/{transferNo}/cancellation")
+    public ApiResponse<PostingView> cancel(@PathVariable String transferNo, @RequestBody TransferCommandEvent command) {
+        if (!transferNo.equals(command.transferNo())) {
+            throw new BusinessException(ErrorCode.INVALID_PARAMETER, "transferNo mismatch");
+        }
+        try {
+            return ApiResponse.success(toView(postingService.cancel(command)));
+        } catch (DuplicateKeyException raced) {
+            // A command posted the transfer concurrently; its result wins.
+            return ApiResponse.success(toView(postingMapper.selectByTransferNo(transferNo)));
+        }
     }
 
     static PostingView toView(TransferPosting p) {

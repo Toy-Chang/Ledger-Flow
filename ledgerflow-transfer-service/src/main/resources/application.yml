@@ -1,0 +1,86 @@
+server:
+  port: ${SERVER_PORT:8082}
+  shutdown: graceful
+
+spring:
+  application:
+    name: ledgerflow-transfer-service
+  datasource:
+    url: ${DB_URL:jdbc:mysql://localhost:3306/ledgerflow_transfer?useUnicode=true&characterEncoding=utf8&useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC}
+    username: ${DB_USERNAME:lf_transfer}
+    password: ${DB_PASSWORD:change_me}
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    hikari:
+      maximum-pool-size: ${DB_POOL_SIZE:20}
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+      password: ${REDIS_PASSWORD:}
+      timeout: 2s
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+  jackson:
+    time-zone: UTC
+    default-property-inclusion: non_null
+  lifecycle:
+    timeout-per-shutdown-phase: 20s
+
+mybatis-plus:
+  mapper-locations: classpath*:/mapper/**/*.xml
+  configuration:
+    map-underscore-to-camel-case: true
+  global-config:
+    banner: false
+    db-config:
+      id-type: auto
+
+springdoc:
+  swagger-ui:
+    path: /swagger-ui.html
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus,metrics
+  endpoint:
+    health:
+      probes:
+        enabled: true
+  metrics:
+    tags:
+      application: ${spring.application.name}
+
+ledgerflow:
+  security:
+    jwt:
+      secret: ${JWT_SECRET:change_me_to_a_long_random_secret_at_least_32_chars}
+      expiration-seconds: ${JWT_EXPIRATION_SECONDS:7200}
+    internal-token: ${INTERNAL_TOKEN:change_me_internal_token}
+  transfer:
+    business-zone: ${BUSINESS_ZONE:Asia/Shanghai}
+    idempotency-ttl-seconds: ${IDEMPOTENCY_TTL_SECONDS:3600}
+    account-service:
+      base-url: ${ACCOUNT_SERVICE_URL:http://localhost:8081}
+      connect-timeout-ms: 1000
+      read-timeout-ms: 3000
+    recovery:
+      enabled: ${RECOVERY_ENABLED:true}
+      interval-ms: ${RECOVERY_INTERVAL_MS:30000}
+      stale-seconds: ${RECOVERY_STALE_SECONDS:60}
+      max-dispatch: ${RECOVERY_MAX_DISPATCH:3}
+  reconciliation:
+    cron: ${RECON_CRON:0 30 1 * * *}
+  messaging:
+    rocketmq:
+      enabled: ${ROCKETMQ_ENABLED:true}
+      name-server: ${ROCKETMQ_NAMESRV:localhost:9876}
+      producer-group: ledgerflow-transfer-producer
+    consumer:
+      max-retries: ${CONSUMER_MAX_RETRIES:3}
+
+logging:
+  pattern:
+    console: "%d{yyyy-MM-dd HH:mm:ss.SSS} [%thread] %-5level [%X{requestId}] %logger{36} - %msg%n"

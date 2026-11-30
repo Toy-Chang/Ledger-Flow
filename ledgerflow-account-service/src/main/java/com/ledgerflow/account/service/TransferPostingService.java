@@ -166,6 +166,20 @@ public class TransferPostingService {
         return posting;
     }
 
+    /**
+     * Operator cancellation of a transfer that never reached the ledger. Writes a REJECTED posting as a fence:
+     * any command for this transfer that arrives later finds the posting and does nothing, so the money can no
+     * longer move. If the transfer was already posted or rejected, returns that result unchanged.
+     */
+    @Transactional
+    public TransferPosting cancel(TransferCommandEvent command) {
+        TransferPosting existing = postingMapper.selectByTransferNo(command.transferNo());
+        if (existing != null) {
+            return existing;
+        }
+        return reject(command, "CANCELLED", "cancelled by operator after recovery was exhausted");
+    }
+
     private void move(Account debit, Account credit, BigDecimal amount, TransactionType debitType,
                       TransactionType creditType, String requestId, String bizNo, String remark) {
         BigDecimal debitBefore = debit.getBalance();
@@ -205,13 +219,17 @@ public class TransferPostingService {
     }
 
     private TransferPosting reject(TransferCommandEvent command, ErrorCode code, String reason) {
+        return reject(command, code.name(), reason);
+    }
+
+    private TransferPosting reject(TransferCommandEvent command, String code, String reason) {
         LocalDateTime now = LocalDateTime.now();
         TransferPosting posting = newPosting(command, command.amount() == null ? BigDecimal.ZERO : command.amount(), now);
         posting.setStatus(PostingStatus.REJECTED);
-        posting.setRejectCode(code.name());
+        posting.setRejectCode(code);
         posting.setRejectReason(reason);
         postingMapper.insert(posting);
-        emitResult(command.transferNo(), TransferResultEvent.REJECTED, code.name(), reason);
+        emitResult(command.transferNo(), TransferResultEvent.REJECTED, code, reason);
         meterRegistry.counter("ledgerflow.postings", "result", "REJECTED").increment();
         log.info("Transfer rejected transferNo={} code={}", command.transferNo(), code);
         return posting;
