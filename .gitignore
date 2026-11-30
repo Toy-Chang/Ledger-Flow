@@ -1,7 +1,24 @@
+# Environment and secrets
 .env
+.env.*
+!.env.example
+
+# Build output
 target/
+*.class
+
+# IDE and OS
 .idea/
 *.iml
+.vscode/
 .DS_Store
+*.swp
+
+# Logs and temporary files
 logs/
+*.log
+tmp/
+*.tmp
+
+# Test and load-test artifacts
 perf/results/

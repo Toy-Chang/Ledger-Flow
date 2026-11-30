@@ -1,6 +1,6 @@
 # BASELINE — CoreLedger 源码审查与基线
 
-审查日期：2026-11-30。审查对象：`/Users/toychang/Downloads/LedgerFlow` 导入时的 CoreLedger 源码（Git 基线提交 `b160f0e`）。
+审查日期：2026-11-30。审查对象：LedgerFlow 本地工作目录导入时的 CoreLedger 源码（Git 基线提交 `b160f0e`）。
 结论以源码和本机实际执行结果为准，README 只作参考。
 
 ## 1. 隔离与环境
