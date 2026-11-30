@@ -1,5 +1,7 @@
 # IMPLEMENTATION_PLAN — 开发任务
 
+> 状态（2026-11-30）：S1–S6 的代码已完成并编译通过；S6 中只执行了单元测试；S7 压测脚本已编写、未执行；S8 文档已完成。详见 `docs/TEST_REPORT.md`。
+
 每个 Stage 结束时：`mvn -B verify` 通过后做一次本地 Commit。
 
 | Stage | 任务 | 依赖 | 优先级 |

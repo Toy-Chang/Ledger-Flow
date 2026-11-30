@@ -1,4 +1,6 @@
-# ARCHITECTURE — LedgerFlow 目标架构
+# ARCHITECTURE — LedgerFlow 架构
+
+本文描述已实现的架构。Phase 1 设计中的决策在实现时保持不变；实现中补充的内容（取消栅栏、7 类差错）已并入下文。
 
 ## 1. 模块与服务
 
@@ -32,6 +34,7 @@ ledgerflow-parent (pom)
 | D8 | 对账模块放在 Transfer Service 内（`reconciliation` 包） | 对账以划转单为主线，数据从 Account 内部接口拉取，不直连对方数据库；数据量和部署规模不需要独立服务 |
 | D9 | 不引入 Spring Cloud Gateway、Nacos、Sentinel、OpenFeign | 只有两个服务、地址固定；本机 8 GB 内存还要运行 MySQL、Redis、RocketMQ。服务间只有 Transfer → Account 的少量内部查询，用 Spring `RestClient` + 超时即可。这些组件写入"可选优化"而不是空配置 |
 | D10 | 引入 Actuator + Micrometer Prometheus | 健康检查用于 Compose；outbox 积压、划转结果、死信数量是有业务意义的指标 |
+| D12 | 人工取消先写账务侧栅栏再改订单 | 只改订单为 FAILED 时，仍在途的命令可能之后记账，造成"订单失败但钱已划走" |
 | D11 | Trace ID：HTTP 头 `X-Request-Id` → MDC → MQ 消息属性 `traceId` → 消费端 MDC | 不引入完整链路追踪系统也能串起一次划转的全部日志 |
 
 ## 3. 划转主流程
@@ -68,7 +71,8 @@ sequenceDiagram
 | 重试耗尽 | 第 N 次消费失败时写 `dead_letter_messages` 并确认；划转单仍为 `PENDING`，由恢复任务回查/重发或转人工 |
 | 消息乱序 / 迟到 | 状态更新用 `UPDATE ... WHERE status IN (允许的前置状态)`，终态不会被覆盖 |
 | 发送持续失败 | outbox 指数退避；超过最大次数标记 `FAILED`，管理员接口重置为 `NEW` |
-| 划转长时间 `PENDING` | 恢复任务回查 Account；已记账则回写结果；未记账则重新下发（最多 N 次）；耗尽转 `MANUAL_REVIEW` |
+| 划转长时间 `PENDING` | 恢复任务回查 Account；已记账则回写结果；未记账则重新下发（共最多 `max-dispatch` 次）；耗尽转 `MANUAL_REVIEW` |
+| `MANUAL_REVIEW` 的处理 | 管理员 `recheck`：有记账结果则回写；`cancel`：先在 Account 侧写入 `REJECTED(CANCELLED)` 记账"栅栏"，之后到达的命令看到已有记账直接忽略，资金不会再移动，然后订单转 `FAILED` |
 | Account Service 宕机 | 命令积压在 MQ；恢复后继续消费；回查失败的轮次跳过，不改状态 |
 | 消息积压 | 消费端并发度可配；outbox 积压数暴露为指标 |
 | 对账发现差错 | 写 `recon_discrepancies`；可安全自动处理的只同步状态，资金类差错人工处理 |
@@ -93,3 +97,32 @@ sequenceDiagram
 
 `deploy/docker-compose.yml`：mysql、redis、rocketmq-namesrv、rocketmq-broker、account-service、transfer-service；可选 profile `observability` 增加 Prometheus。
 MySQL 一个实例承载两个库，每个服务使用自己的数据库用户，只授权自己的库。
+
+## 8. 对账规则（`ReconciliationComparator`）
+
+| 订单 \ 记账 | 无记账 | POSTED | REJECTED | REVERSED |
+|---|---|---|---|---|
+| SUCCEEDED | `MISSING_POSTING`（人工） | 一致 | `STATUS_MISMATCH`（人工） | `STATUS_MISMATCH`（人工） |
+| FAILED | `STATUS_MISMATCH`（人工，未动钱） | `STATUS_MISMATCH`（人工，可冲正） | 一致 | 一致（已冲正，净额为 0） |
+| PENDING / MANUAL_REVIEW | `MISSING_POSTING`（人工） | `STATUS_MISMATCH`，**自动**同步为 SUCCEEDED | `STATUS_MISMATCH`，**自动**同步为 FAILED | `STATUS_MISMATCH`（人工） |
+| 无订单 | — | `POSTING_WITHOUT_ORDER`（人工，可冲正） | `POSTING_WITHOUT_ORDER` | `POSTING_WITHOUT_ORDER` |
+
+金额不同记 `AMOUNT_MISMATCH`，账户不同记 `ACCOUNT_MISMATCH`。账务完整性检查产生 `LEDGER_IMBALANCE`（余额≠流水、流水不成对、全局转出≠转入）和 `DUPLICATE_POSTING`（同一划转多于一条转出或转入）。
+
+人工动作（`DiscrepancyService`）：`SYNC_STATUS`（重新回查后同步非终态订单）、`REVERSE_POSTING`（订单不存在或为 FAILED 时冲正，`requestId = RECON-{差错id}`，同一划转只能冲正一次）、`CLOSE`（必须填写备注）。差错行带 `@Version`，两人同时处理时只有一人成功。
+
+## 9. API
+
+| 服务 | 方法与路径 | 权限 |
+|---|---|---|
+| account | CoreLedger 原有 12 个接口（`/api/v1/auth/**`、`/api/v1/users/me`、`/api/v1/accounts/**`、`/api/v1/admin/{users,accounts,audit-logs}`） | 同 CoreLedger |
+| account | `GET /internal/v1/postings/{transferNo}`、`GET /internal/v1/postings?businessDate=&afterId=&limit=`、`GET /internal/v1/ledger/integrity`、`POST /internal/v1/postings/{transferNo}/reversal`、`POST /internal/v1/postings/{transferNo}/cancellation` | `X-Internal-Token` |
+| transfer | `POST /api/v1/transfers`（新建 202，重放 200）、`GET /api/v1/transfers/{transferNo}`、`GET /api/v1/transfers` | 登录用户（只看自己的，管理员看全部） |
+| transfer | `POST /api/v1/admin/transfers/recovery`、`POST /api/v1/admin/transfers/{no}/recheck`、`POST /api/v1/admin/transfers/{no}/cancel` | `ROLE_ADMIN` |
+| transfer | `POST/GET /api/v1/admin/reconciliation/runs?date=`、`GET /api/v1/admin/reconciliation/discrepancies`、`POST /api/v1/admin/reconciliation/discrepancies/{id}/resolve` | `ROLE_ADMIN` |
+| 两者 | `GET /api/v1/admin/messaging/outbox?status=`、`POST .../outbox/{id}/retry`、`GET .../dead-letters`、`POST .../dead-letters/{id}/redrive`、`POST .../dead-letters/{id}/ignore` | `ROLE_ADMIN` |
+| 两者 | `/actuator/health`、`/actuator/prometheus`、`/swagger-ui.html` | 公开 |
+
+## 10. 指标
+
+`ledgerflow.outbox.pending`（gauge）、`ledgerflow.outbox.published`、`ledgerflow.outbox.publish.failures`、`ledgerflow.outbox.exhausted`、`ledgerflow.messages.consumed{group,outcome}`、`ledgerflow.postings{result}`、`ledgerflow.transfers.transitions{to}`、`ledgerflow.transfers.result.conflicts`。

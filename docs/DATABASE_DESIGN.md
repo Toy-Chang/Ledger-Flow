@@ -33,7 +33,7 @@
 | `amount` | DECIMAL(19,2) | |
 | `initiator_user_id` | BIGINT | 发起人，用于归属校验 |
 | `business_date` | DATE | 划转单业务日期（来自事件），对账按此分组 |
-| `status` | VARCHAR(16) | `POSTED` / `REJECTED` / `REVERSED` |
+| `status` | VARCHAR(16) | `POSTED` / `REJECTED` / `REVERSED`（`REJECTED` 也用于人工取消的"栅栏"记录，`reject_code = CANCELLED`） |
 | `reject_code`、`reject_reason` | | 业务拒绝原因 |
 | `posted_at`、`reversed_at` | DATETIME(3) | |
 | `reversal_request_id` | VARCHAR(64) | 冲正请求号 |
@@ -71,7 +71,7 @@
 
 索引：`idx_orders_status_updated(status, updated_at)` 供恢复任务扫描；`idx_orders_business_date` 供对账。
 
-`transfer_status_history`：`transfer_no`、`from_status`、`to_status`、`reason`、`created_at`，每次状态变化追加一行。
+`transfer_status_history`：`transfer_no`、`from_status`、`to_status`、`reason`、`trace_id`、`created_at`，每次状态变化追加一行。
 
 ### V2：消息基础设施
 
@@ -79,18 +79,18 @@
 
 ### V3：对账
 
-`recon_batches`：一次对账运行。`recon_date`、`status`（`RUNNING` / `COMPLETED` / `FAILED`）、`order_count`、`posting_count`、`matched_count`、`discrepancy_count`、`triggered_by`、`started_at`、`finished_at`、`error`。
+`recon_batches`：一次对账运行。`recon_date`、`status`（`RUNNING` / `COMPLETED` / `FAILED`）、`order_count`、`posting_count`、`matched_count`、`discrepancy_count`、`auto_resolved_count`、`triggered_by`、`started_at`、`finished_at`、`error`。
 
 `recon_discrepancies`
 
 | 列 | 说明 |
 |---|---|
 | `batch_id`、`recon_date` | |
-| `type` | `MISSING_POSTING`、`POSTING_WITHOUT_ORDER`、`AMOUNT_MISMATCH`、`STATUS_MISMATCH`、`LEDGER_IMBALANCE` |
-| `ref_key` | 划转单号，或 `ACC:{accountId}`（余额与流水不符） |
+| `type` | `MISSING_POSTING`、`POSTING_WITHOUT_ORDER`、`AMOUNT_MISMATCH`、`ACCOUNT_MISMATCH`、`STATUS_MISMATCH`、`DUPLICATE_POSTING`、`LEDGER_IMBALANCE` |
+| `ref_key` | 划转单号；`ACC:{accountId}`（余额与流水不符）；`GLOBAL:TRANSFER_TOTALS`（全局转出≠转入） |
 | `order_status`、`posting_status`、`order_amount`、`posting_amount`、`detail` | 差错证据 |
 | `status` | `OPEN` / `RESOLVED` |
-| `resolution` | `AUTO_SYNC_STATUS`、`SYNC_STATUS`、`REVERSED`、`MANUAL_CLOSED` |
+| `resolution` | `AUTO_SYNC_STATUS`、`AUTO_CLEARED`（重跑时差错已消失）、`SYNC_STATUS`、`REVERSED`、`MANUAL_CLOSED` |
 | `handled_by`、`handled_at`、`note`、`version` | 处理记录；`version` 防止并发重复处理 |
 
 约束：`UK(recon_date, type, ref_key)`，同一天重复对账不会重复登记同一差错。
